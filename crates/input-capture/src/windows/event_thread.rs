@@ -380,7 +380,38 @@ fn is_lock_vk(vk: u32) -> bool {
     matches!(vk, VK_CAPITAL | VK_NUMLOCK | VK_SCROLL)
 }
 
+/// DIAGNOSTIC (#275), not for merge: where each media key comes from.
+///
+/// Media keys only, and never which one (#117), crossed or not. `injected` is
+/// LLKHF_INJECTED (0x10): set for a key made by software (SendInput,
+/// keybd_event), clear for one from a keyboard driver. `lower_il` is
+/// LLKHF_LOWER_IL_INJECTED (0x02). `extra` is dwExtraInfo, which software
+/// that injects often stamps with its own tag.
+fn log_media_key_source(wparam: WPARAM, lparam: LPARAM, crossed: Option<Position>) {
+    let k: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if media_vk_to_evdev(k.vkCode).is_none() {
+        return;
+    }
+    let dir = match wparam.0 as u32 {
+        WM_KEYDOWN | WM_SYSKEYDOWN => "down",
+        WM_KEYUP | WM_SYSKEYUP => "up",
+        _ => "other",
+    };
+    // Which media key is left out (#117): the receiver's own log names it,
+    // and the timing joins the two.
+    log::info!(
+        "#275 a media key went {dir}: injected={} lower_il={} flags={:#x} extra={:#x} t={} crossed={crossed:?}",
+        k.flags.0 & 0x10 != 0,
+        k.flags.0 & 0x02 != 0,
+        k.flags.0,
+        k.dwExtraInfo,
+        k.time,
+    );
+}
+
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    log_media_key_source(wparam, lparam, ACTIVE_CLIENT.get());
+
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
         return CallNextHookEx(None, ncode, wparam, lparam);
