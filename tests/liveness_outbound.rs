@@ -47,7 +47,7 @@ fn receiver(identity: &common::Identity) -> quinn::Endpoint {
 // LEDGER T67 | class B | 5 process: FrontendEvent::State from the built daemon over IPC
 #[test]
 fn a_closed_outbound_link_is_shown_down_within_a_second() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

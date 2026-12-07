@@ -272,7 +272,7 @@ where
     Fut: Future<Output = Vec<String>>,
 {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let base = PathBuf::from(format!("/tmp/h-pick-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("scratch base");

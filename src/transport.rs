@@ -126,12 +126,36 @@ pub type Offered = Arc<Mutex<Option<Dialler>>>;
 pub struct RoleResolver {
     key: Arc<rustls::sign::CertifiedKey>,
     offered: Offered,
+    without_hybrid: WithoutHybrid,
 }
 
 impl RoleResolver {
-    pub fn new(key: Arc<rustls::sign::CertifiedKey>, offered: Offered) -> Self {
-        Self { key, offered }
+    /// A resolver noting the role in `offered`, and in `without_hybrid`
+    /// whether the client offered none of [`key_exchange`].
+    pub fn noting(
+        key: Arc<rustls::sign::CertifiedKey>,
+        offered: Offered,
+        without_hybrid: WithoutHybrid,
+    ) -> Self {
+        Self {
+            key,
+            offered,
+            without_hybrid,
+        }
     }
+}
+
+/// Where a listener's certificate resolver notes that a connecting client
+/// offered none of [`key_exchange`]: a hops older than v0.13.1, which the
+/// handshake then refuses (#18). The resolver runs on the ClientHello,
+/// before the group is chosen, so the note is there when the refusal is.
+pub type WithoutHybrid = Arc<std::sync::atomic::AtomicBool>;
+
+/// Whether a ClientHello offering `groups` offers any of [`key_exchange`].
+pub(crate) fn offers_hybrid(groups: &[rustls::NamedGroup]) -> bool {
+    key_exchange()
+        .iter()
+        .any(|ours| groups.contains(&ours.name()))
 }
 
 impl rustls::server::ResolvesServerCert for RoleResolver {
@@ -144,6 +168,11 @@ impl rustls::server::ResolvesServerCert for RoleResolver {
             chosen_role(&offered)
         });
         *self.offered.lock().expect("lock") = role;
+        let without = client_hello
+            .named_groups()
+            .is_some_and(|groups| !offers_hybrid(groups));
+        self.without_hybrid
+            .store(without, std::sync::atomic::Ordering::SeqCst);
         Some(self.key.clone())
     }
 }
@@ -221,17 +250,40 @@ pub(crate) fn close_reason(
 
 static INSTALL: Once = Once::new();
 
-/// Install the rustls ring [`CryptoProvider`] exactly once. MUST run before any
-/// rustls `ClientConfig`/`ServerConfig` builder, or they panic. Idempotent, so
-/// it is safe (and required) to call from every config-building entry point.
+/// The only key exchange a link offers or accepts: X25519 and ML-KEM-768
+/// together (#18). Recorded traffic stays secret unless both are broken.
+///
+/// No classical group is offered or accepted. A peer that cannot do this is
+/// refused, never quietly met with a weaker exchange: what a link carries is
+/// keystrokes, and a recording of them can be broken years later.
+pub(crate) fn key_exchange() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
+}
+
+/// The provider every link is built with: aws-lc-rs, restricted to
+/// [`key_exchange`].
+pub(crate) fn link_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: key_exchange(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+/// Install [`link_provider`] as the process default exactly once. MUST run
+/// before any rustls builder that takes the default, or it panics.
+/// Idempotent, so it is safe (and required) to call from every
+/// config-building entry point.
+///
+/// Every link's config names [`provider`] itself as well, so a default some
+/// other code installed first cannot widen what a link accepts.
 pub fn install_crypto_provider() {
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = link_provider().install_default();
     });
 }
 
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    Arc::new(link_provider())
 }
 
 /// Fingerprint string (`aa:bb:..` lowercase) of a DER cert — identical to

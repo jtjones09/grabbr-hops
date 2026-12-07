@@ -119,7 +119,7 @@ impl std::fmt::Display for CeremonyError {
 
 /// Fill `buf` from the TLS provider's random source. False if it failed.
 pub(crate) fn fill_random(buf: &mut [u8]) -> bool {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(buf)
         .is_ok()

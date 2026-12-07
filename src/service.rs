@@ -603,6 +603,16 @@ fn adding_verdict(a: Adding) -> AddVerdict {
 /// What the person is told when a pairing ends on its own. `answered_adding`
 /// is this machine adding the other, its person having confirmed: only then
 /// can the other machine have paired alone, its answer lost on the way.
+/// What the person is told when `name` runs a hops that offers only
+/// classical key exchange (#18).
+pub(crate) fn without_hybrid_notice(name: &str) -> String {
+    format!(
+        "{name} runs a hops older than v0.13.1, which this version will not connect \
+         to: links now use post-quantum key exchange, so a recording of one cannot be \
+         read later. Update hops on {name}."
+    )
+}
+
 pub(crate) fn ended_notice(name: &str, why: &crate::pairing::Why, answered_adding: bool) -> String {
     use crate::pairing::Why;
     let stranded = if answered_adding {
@@ -1722,6 +1732,18 @@ impl Service {
             EmulationEvent::ConnectionAttempt { fingerprint, addr } => {
                 self.raise_connection_attempt(fingerprint, AttemptOrigin::Inbound, Some(addr));
             }
+            EmulationEvent::WithoutHybrid { addr } => {
+                let handles = self.client_manager.handles_with_ip(addr.ip());
+                if handles.is_empty() {
+                    log::warn!(
+                        "{addr} offered only classical key exchange: a hops older than \
+                         v0.13.1, refused (#18)"
+                    );
+                }
+                for handle in handles {
+                    self.tell_without_hybrid(handle, addr, Instant::now());
+                }
+            }
             EmulationEvent::Entered {
                 addr,
                 pos,
@@ -2224,6 +2246,17 @@ impl Service {
     /// added: the machine it names may simply not have approved this one yet,
     /// which is the expected state of a pairing in progress, so that is
     /// activity until adding ends, and adding says so if it runs out of time.
+    /// Tell the person that device `handle`, at `addr`, runs a hops that
+    /// offers only classical key exchange, at most once a quiet period.
+    fn tell_without_hybrid(&mut self, handle: ClientHandle, addr: SocketAddr, now: Instant) {
+        if !self.refusal_notices.due(handle, "without-hybrid", now) {
+            return;
+        }
+        let name = self.device_name(handle);
+        log::warn!("{name} at {addr} offers only classical key exchange: hops older than v0.13.1");
+        self.notify_frontend(FrontendEvent::Error(without_hybrid_notice(&name)));
+    }
+
     fn handle_dial_refusal(&mut self, refusal: DialRefusal) {
         let now = Instant::now();
         match refusal {
@@ -2360,6 +2393,9 @@ impl Service {
                     "{name} refused this machine's connection: it holds no pairing that lets \
                      it control this machine. To pair again, open add device on {name}."
                 )));
+            }
+            DialRefusal::WithoutHybrid { handle, addr } => {
+                self.tell_without_hybrid(handle, addr, now);
             }
             DialRefusal::OlderVersion { handle, addr } => {
                 if !self.refusal_notices.due(handle, "older-version", now) {
@@ -4858,6 +4894,9 @@ mod a_move_onto_a_taken_edge;
 
 #[cfg(all(test, unix))]
 mod a_machine_that_only_drives_this_one;
+
+#[cfg(all(test, unix))]
+mod an_older_hops_dialling_in;
 
 #[cfg(all(test, unix, any(feature = "tui", feature = "slint")))]
 mod every_pairing_is_listed;

@@ -137,6 +137,9 @@ pub(crate) enum EmulationEvent {
         fingerprint: String,
         addr: SocketAddr,
     },
+    /// A handshake from `addr` refused because it offered only classical
+    /// key exchange: a hops older than v0.13.1 (#18).
+    WithoutHybrid { addr: SocketAddr },
     /// new connection
     Entered {
         /// address of the connection
@@ -557,6 +560,9 @@ impl ListenTask {
                     // 10-15 s later, and end its session (#156).
                     Some(ListenEvent::RemovedBy { fingerprint }) => {
                         self.event_tx.send(EmulationEvent::RemovedBy { fingerprint }).expect("channel closed");
+                    }
+                    Some(ListenEvent::WithoutHybrid { addr }) => {
+                        self.event_tx.send(EmulationEvent::WithoutHybrid { addr }).expect("channel closed");
                     }
                     Some(ListenEvent::Closed { addr }) => {
                         log::debug!("{addr} closed its connection: letting go of anything it held");

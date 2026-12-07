@@ -123,6 +123,11 @@ pub(crate) enum ListenEvent {
     RemovedBy {
         fingerprint: String,
     },
+    /// A handshake from `addr` refused because it offered only classical
+    /// key exchange: a hops older than v0.13.1 (#18).
+    WithoutHybrid {
+        addr: SocketAddr,
+    },
 }
 
 /// Failed handshakes, summarised in the log rather than one line each.
@@ -281,15 +286,29 @@ pub(crate) fn server_config(
     trust: Trust,
     refused: Arc<StdMutex<Option<String>>>,
 ) -> Result<quinn::ServerConfig, ListenerCreationError> {
+    server_config_noting(identity, trust, refused, Default::default())
+}
+
+/// [`server_config`], also noting in `without_hybrid` whether the client
+/// offered only classical key exchange (#18).
+pub(crate) fn server_config_noting(
+    identity: &Identity,
+    trust: Trust,
+    refused: Arc<StdMutex<Option<String>>>,
+    without_hybrid: transport::WithoutHybrid,
+) -> Result<quinn::ServerConfig, ListenerCreationError> {
     // The resolver notes which role the client asked for; the verifier, which
     // shares the slot, asks the lease the question for that role (#15).
     let offered: transport::Offered = Default::default();
     let verifier = Arc::new(FpClientVerifier::for_roles(trust, refused, offered.clone()));
-    let resolver = Arc::new(transport::RoleResolver::new(
+    let resolver = Arc::new(transport::RoleResolver::noting(
         transport::certified_key(identity)?,
         offered,
+        without_hybrid,
     ));
-    let mut crypto = rustls::ServerConfig::builder()
+    let mut crypto = rustls::ServerConfig::builder_with_provider(transport::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(resolver);
     crypto.alpn_protocols = transport::served_alpns();
@@ -420,15 +439,25 @@ impl LanMouseListener {
                             // concurrently, so a slot shared between them could
                             // hand one connection's rejection to another (#83).
                             let refused: Arc<StdMutex<Option<String>>> = Default::default();
-                            let connecting = match server_config(
+                            let without_hybrid: transport::WithoutHybrid = Default::default();
+                            let connecting = match server_config_noting(
                                 &identity,
                                 authorized_accept.clone(),
                                 refused.clone(),
+                                without_hybrid.clone(),
                             ) {
                                 Ok(cfg) => match incoming.accept_with(Arc::new(cfg)) {
                                     Ok(connecting) => connecting,
                                     Err(e) => {
                                         failures.borrow_mut().note(remote, &e, Instant::now());
+                                        // quinn reads the ClientHello here, so a
+                                        // refused key exchange ends the handshake
+                                        // before it is handed on.
+                                        if without_hybrid.load(std::sync::atomic::Ordering::SeqCst) {
+                                            let _ = listen_tx.send(ListenEvent::WithoutHybrid {
+                                                addr: remote,
+                                            });
+                                        }
                                         continue;
                                     }
                                 },
@@ -569,6 +598,13 @@ impl LanMouseListener {
                                     }
                                     Err(e) => {
                                         failures.borrow_mut().note(remote, &e, Instant::now());
+                                        // Said whether or not the line above was
+                                        // due: it names the machine to update.
+                                        if without_hybrid.load(std::sync::atomic::Ordering::SeqCst) {
+                                            let _ = listen_tx.send(ListenEvent::WithoutHybrid {
+                                                addr: remote,
+                                            });
+                                        }
                                         let refused = refused.lock().expect("lock").take();
                                         if let Some(fingerprint) = refused {
                                             let _ = listen_tx.send(ListenEvent::Rejected {
@@ -1436,7 +1472,7 @@ mod each_rejection_names_its_own_connection {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            rustls::crypto::aws_lc_rs::default_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
@@ -1919,6 +1955,110 @@ mod a_removed_machine_is_told {
                 told.as_deref(),
                 Some(tx.fingerprint.as_str()),
                 "the receiver was not told the dialler removed it"
+            );
+        });
+    }
+}
+
+/// #18: a hops older than v0.13.1 offers only classical key exchange. The
+/// production listener refuses it and says which address it came from; a
+/// dialler that offers the hybrid and is refused for anything else is not
+/// mistaken for one.
+#[cfg(test)]
+mod an_older_hops_dialling_in_is_noted {
+    use super::*;
+    use crate::test_harness::{classical_only_client, machine, run_local};
+    use crate::trust::{Caps, TrustStore};
+    use std::sync::RwLock;
+
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    fn kind(e: &ListenEvent) -> String {
+        match e {
+            ListenEvent::WithoutHybrid { addr } => format!("WithoutHybrid from {addr}"),
+            ListenEvent::Rejected { addr, .. } => format!("Rejected from {addr}"),
+            _ => "another event".into(),
+        }
+    }
+
+    async fn next_refusal(
+        listener: &mut LanMouseListener,
+        within: Duration,
+    ) -> Option<ListenEvent> {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), listener.next()).await {
+                Ok(Some(
+                    e @ (ListenEvent::WithoutHybrid { .. } | ListenEvent::Rejected { .. }),
+                )) => {
+                    return Some(e);
+                }
+                Ok(None) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    // LEDGER T18-4 | class B | 6 struct state: the ListenEvent the production listener emits for a classical-only dialler, and for a hybrid-offering stranger
+    #[test]
+    fn a_dialler_offering_only_classical_key_exchange_is_noted_by_address() {
+        run_local(async {
+            let (rx, old, stranger) = (machine(), machine(), machine());
+            let mut store = TrustStore::new(&rx.fingerprint, 0).expect("ours");
+            store
+                .issue_confirmed(&old.fingerprint, "old", Caps::INBOUND)
+                .expect("issue");
+            let trust: Trust = Arc::new(RwLock::new(store));
+            let (clipboard_tx, _clipboard) = local_channel::mpsc::channel();
+            std::mem::forget(_clipboard);
+            let (mut listener, port) =
+                LanMouseListener::bind_loopback(rx.identity.clone(), trust, clipboard_tx)
+                    .await
+                    .expect("a loopback listener");
+            let addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+
+            let ep = Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("endpoint");
+            let from = ep.local_addr().expect("local addr");
+            let cfg = classical_only_client(&old, transport::ALPN);
+            let dialled = tokio::time::timeout(
+                Duration::from_secs(5),
+                ep.connect_with(cfg, addr, "grabbr").expect("connect"),
+            )
+            .await;
+            assert!(
+                !matches!(dialled, Ok(Ok(_))),
+                "the production listener completed a handshake offering only \
+                 classical key exchange"
+            );
+            let noted = next_refusal(&mut listener, DEADLINE).await;
+            assert!(
+                matches!(noted, Some(ListenEvent::WithoutHybrid { addr }) if addr.port() == from.port()),
+                "a dialler offering only classical key exchange was not noted by its \
+                 address: {:?}",
+                noted.as_ref().map(kind)
+            );
+
+            // A stranger offering the hybrid is refused for being a stranger,
+            // and is not said to run an older hops.
+            let cfg = crate::connect::client_config_for(
+                &stranger.identity,
+                Arc::new(RwLock::new(
+                    TrustStore::new(&stranger.fingerprint, 0).expect("ours"),
+                )),
+                Default::default(),
+                transport::Dialler::Drives,
+            );
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                ep.connect_with(cfg, addr, "grabbr").expect("connect"),
+            )
+            .await;
+            let noted = next_refusal(&mut listener, Duration::from_secs(3)).await;
+            assert!(
+                matches!(noted, Some(ListenEvent::Rejected { .. }) | None),
+                "a stranger offering the hybrid was said to run an older hops: {:?}",
+                noted.as_ref().map(kind)
             );
         });
     }

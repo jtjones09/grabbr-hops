@@ -145,7 +145,7 @@ impl ClientCertVerifier for RefuseEveryone {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
     fn verify_tls13_signature(
@@ -158,11 +158,11 @@ impl ClientCertVerifier for RefuseEveryone {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -195,7 +195,7 @@ fn refusing_receiver(me: &common::Identity) -> u16 {
 // LEDGER T2377 | class B | 2 bytes (IPC events) from the built daemon, peers over loopback QUIC
 #[tokio::test(flavor = "current_thread")]
 async fn refusals_reach_the_app_as_errors_or_activity_and_a_stranger_prompts_once_per_address() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let paired = common::Identity::new();
     let (daemon, port) = common::start_paired(
         "h-refuse",

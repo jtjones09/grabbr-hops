@@ -5366,3 +5366,191 @@ mod the_windows_daemon_is_never_installed_elevated {
         assert!(linux.is_empty(), "{linux:?}");
     }
 }
+
+/// #18: every link uses X25519 and ML-KEM-768 together, and a peer that
+/// offers only classical key exchange is refused rather than met with it.
+/// hops v0.13.0 and earlier offer only X25519, P-256 and P-384, so these
+/// stand in for one.
+#[cfg(test)]
+mod a_link_never_settles_for_classical_key_exchange {
+    use crate::transport::{self, Dialler};
+    use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::Duration;
+
+    /// What hops v0.13.0 offered: the `ring` provider's whole list.
+    fn classical() -> Vec<&'static dyn SupportedKxGroup> {
+        vec![
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::SECP256R1,
+            aws_lc_rs::kx_group::SECP384R1,
+        ]
+    }
+
+    fn hybrid() -> Vec<&'static dyn SupportedKxGroup> {
+        vec![aws_lc_rs::kx_group::X25519MLKEM768]
+    }
+
+    fn offering(groups: Vec<&'static dyn SupportedKxGroup>) -> Arc<CryptoProvider> {
+        Arc::new(CryptoProvider {
+            kx_groups: groups,
+            ..aws_lc_rs::default_provider()
+        })
+    }
+
+    fn trusting(ours: &str, theirs: &str) -> transport::Trust {
+        let mut s = crate::trust::TrustStore::new(ours, 0).expect("ours");
+        s.issue_confirmed(theirs, "peer", crate::trust::Caps::KNOWN)
+            .expect("issue");
+        Arc::new(RwLock::new(s))
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    async fn completes(ep: &quinn::Endpoint, cfg: quinn::ClientConfig, addr: SocketAddr) -> bool {
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            ep.connect_with(cfg, addr, "grabbr").expect("connect"),
+        )
+        .await;
+        matches!(done, Ok(Ok(_)))
+    }
+
+    // LEDGER T18-1 | class B | 1 return value: a loopback handshake against listen::server_config, dialled by a client offering only the classical groups and by one offering the hybrid
+    /// The production listener refuses a dialler that offers only classical
+    /// key exchange, and completes with one that offers the hybrid.
+    #[test]
+    fn the_listener_refuses_a_dialler_offering_only_classical_key_exchange() {
+        transport::install_crypto_provider();
+        runtime().block_on(async {
+            let (server, client) = (super::a_test_identity(), super::a_test_identity());
+            let (server_fp, client_fp) = (
+                transport::fingerprint_of(&server.cert),
+                transport::fingerprint_of(&client.cert),
+            );
+            let cfg = crate::listen::server_config(
+                &server,
+                trusting(&server_fp, &client_fp),
+                Default::default(),
+            )
+            .expect("the production server config");
+            let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().expect("addr"))
+                .expect("server endpoint");
+            let addr = endpoint.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    tokio::spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            conn.closed().await;
+                        }
+                    });
+                }
+            });
+            let client_trust = trusting(&client_fp, &server_fp);
+            let dial = |groups| {
+                let mut crypto = rustls::ClientConfig::builder_with_provider(offering(groups))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .expect("TLS 1.3")
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(
+                        transport::FpServerVerifier::for_role(
+                            client_trust.clone(),
+                            Arc::new(Mutex::new(None)),
+                            Dialler::Drives,
+                        ),
+                    ))
+                    .with_client_auth_cert(vec![client.cert.clone()], client.key.clone_key())
+                    .expect("client auth");
+                crypto.alpn_protocols = vec![transport::ALPN.to_vec()];
+                quinn::ClientConfig::new(Arc::new(
+                    quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic client"),
+                ))
+            };
+            let ep = quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().expect("addr"))
+                .expect("client endpoint");
+            assert!(
+                completes(&ep, dial(hybrid()), addr).await,
+                "a dialler offering the hybrid could not complete a handshake with \
+                 the production listener, so the refusal below proves nothing"
+            );
+            assert!(
+                !completes(&ep, dial(classical()), addr).await,
+                "the production listener completed a handshake with a dialler \
+                 offering only X25519, P-256 and P-384: a recording of that link \
+                 is readable by anyone who later breaks classical key exchange. \
+                 A link uses the hybrid or does not open (#18)."
+            );
+        });
+    }
+
+    // LEDGER T18-2 | class B | 1 return value: a loopback handshake dialled with connect::client_config_for, against a listener offering only the classical groups and one offering the hybrid
+    /// The production dialler refuses a listener that offers only classical
+    /// key exchange, and completes with one that offers the hybrid.
+    #[test]
+    fn the_dialler_refuses_a_listener_offering_only_classical_key_exchange() {
+        transport::install_crypto_provider();
+        runtime().block_on(async {
+            let (server, client) = (super::a_test_identity(), super::a_test_identity());
+            let (server_fp, client_fp) = (
+                transport::fingerprint_of(&server.cert),
+                transport::fingerprint_of(&client.cert),
+            );
+            let listener = |groups| {
+                let mut crypto = rustls::ServerConfig::builder_with_provider(offering(groups))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .expect("TLS 1.3")
+                    .with_client_cert_verifier(Arc::new(transport::FpClientVerifier::new(
+                        trusting(&server_fp, &client_fp),
+                        Arc::new(Mutex::new(None)),
+                    )))
+                    .with_single_cert(vec![server.cert.clone()], server.key.clone_key())
+                    .expect("server cert");
+                crypto.alpn_protocols = vec![transport::ALPN.to_vec()];
+                let cfg = quinn::ServerConfig::with_crypto(Arc::new(
+                    quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("quic server"),
+                ));
+                let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().expect("addr"))
+                    .expect("server endpoint");
+                let addr = endpoint.local_addr().expect("local addr");
+                tokio::spawn(async move {
+                    while let Some(incoming) = endpoint.accept().await {
+                        tokio::spawn(async move {
+                            if let Ok(conn) = incoming.await {
+                                conn.closed().await;
+                            }
+                        });
+                    }
+                });
+                addr
+            };
+            let dial = || {
+                crate::connect::client_config_for(
+                    &client,
+                    trusting(&client_fp, &server_fp),
+                    Arc::new(Mutex::new(None)),
+                    Dialler::Drives,
+                )
+            };
+            let ep = quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().expect("addr"))
+                .expect("client endpoint");
+            assert!(
+                completes(&ep, dial(), listener(hybrid())).await,
+                "the production dialler could not complete a handshake with a \
+                 listener offering the hybrid, so the refusal below proves nothing"
+            );
+            assert!(
+                !completes(&ep, dial(), listener(classical())).await,
+                "the production dialler completed a handshake with a listener \
+                 offering only X25519, P-256 and P-384: a recording of that link \
+                 is readable by anyone who later breaks classical key exchange. \
+                 A link uses the hybrid or does not open (#18)."
+            );
+        });
+    }
+}
