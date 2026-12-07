@@ -357,10 +357,23 @@ impl rustls::client::danger::ServerCertVerifier for ProbeVerifier {
 
 /// A probe's config: [`transport::ALPN_DRIVEN`] alone, no certificate of
 /// this machine's, and a [`ProbeVerifier`] writing to `shown`.
-fn probe_config(shown: Arc<StdMutex<Option<String>>>) -> Option<quinn::ClientConfig> {
-    transport::install_crypto_provider();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut crypto = rustls::ClientConfig::builder()
+///
+/// The one config that offers classical key exchange as well as
+/// [`transport::key_exchange`]: it exists to recognise a hops too old to
+/// connect to, which offers only classical groups. It carries nothing: no
+/// handshake it starts is finished, and no certificate of this machine's
+/// or frame is ever sent on it.
+fn probe_config(
+    shown: Arc<StdMutex<Option<String>>>,
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> Option<quinn::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: groups,
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    });
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .ok()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(ProbeVerifier { shown, provider }))
         .with_no_client_auth();
@@ -384,7 +397,10 @@ pub(crate) async fn older_version_at(ips: &[IpAddr], port: u16) -> Option<Legacy
         let addr = SocketAddr::new(ip, port);
         probes.spawn_local(async move {
             let shown: Arc<StdMutex<Option<String>>> = Default::default();
-            let cfg = probe_config(shown.clone())?;
+            let cfg = probe_config(
+                shown.clone(),
+                rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS.to_vec(),
+            )?;
             let endpoint = Endpoint::client(unspecified(addr)).ok()?;
             let connecting = endpoint.connect_with(cfg, addr, "grabbr").ok()?;
             let ended = match tokio::time::timeout(DIAL_TIMEOUT, connecting).await {
@@ -408,6 +424,46 @@ pub(crate) async fn older_version_at(ips: &[IpAddr], port: u16) -> Option<Legacy
     while let Some(done) = probes.join_next().await {
         if let Ok(Some(answer)) = done {
             return Some(answer);
+        }
+    }
+    None
+}
+
+/// The groups a hops older than v0.13.1 offers: the `ring` provider's.
+fn classical_groups() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1]
+}
+
+/// Ask `ips` at `port` whether a hops there answers once offered only
+/// classical key exchange, after a dial offering the hybrid went
+/// unanswered: one that does is older than v0.13.1 (#18), and the address
+/// it answered at is returned.
+///
+/// A hops of this version refuses the offer before it shows a
+/// certificate, so only an older one is found. As with
+/// [`older_version_at`], no handshake is finished and nothing of this
+/// machine's is sent: the certificate shown is refused unread.
+pub(crate) async fn without_hybrid_at(ips: &[IpAddr], port: u16) -> Option<SocketAddr> {
+    let mut probes = JoinSet::new();
+    for &ip in ips {
+        let addr = SocketAddr::new(ip, port);
+        probes.spawn_local(async move {
+            let shown: Arc<StdMutex<Option<String>>> = Default::default();
+            let cfg = probe_config(shown.clone(), classical_groups())?;
+            let endpoint = Endpoint::client(unspecified(addr)).ok()?;
+            let connecting = endpoint.connect_with(cfg, addr, "grabbr").ok()?;
+            if let Ok(Ok(conn)) = tokio::time::timeout(DIAL_TIMEOUT, connecting).await {
+                // Not reached: the verifier refuses every certificate.
+                conn.close(0u32.into(), b"probe");
+            }
+            let answered = shown.lock().expect("lock").is_some();
+            answered.then_some(addr)
+        });
+    }
+    while let Some(done) = probes.join_next().await {
+        if let Ok(Some(addr)) = done {
+            return Some(addr);
         }
     }
     None
@@ -678,15 +734,19 @@ async fn hold(
             Err(e) => {
                 log::debug!("client {handle}: dialling {fingerprint} to be driven: {e:?}");
                 let mut refusal = told(handle, &fingerprint, &e);
-                if matches!(e, DialBackError::NotAnswered) && port == hops_ipc::DEFAULT_PORT {
+                if matches!(e, DialBackError::NotAnswered) {
                     let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
-                    let legacy = older_version_at(&ips, hops_ipc::PORT_BEFORE_V013).await;
-                    refusal = legacy.map(|answer| match answer {
-                        LegacyAnswer::OlderVersion(addr) => {
-                            DialRefusal::OlderVersion { handle, addr }
-                        }
-                        LegacyAnswer::OldPort(addr) => DialRefusal::OldPort { handle, addr },
-                    });
+                    if let Some(addr) = without_hybrid_at(&ips, port).await {
+                        refusal = Some(DialRefusal::WithoutHybrid { handle, addr });
+                    } else if port == hops_ipc::DEFAULT_PORT {
+                        let legacy = older_version_at(&ips, hops_ipc::PORT_BEFORE_V013).await;
+                        refusal = legacy.map(|answer| match answer {
+                            LegacyAnswer::OlderVersion(addr) => {
+                                DialRefusal::OlderVersion { handle, addr }
+                            }
+                            LegacyAnswer::OldPort(addr) => DialRefusal::OldPort { handle, addr },
+                        });
+                    }
                 }
                 if let Some(refusal) = refusal {
                     let _ = context.refusals.send(refusal);
@@ -1783,6 +1843,52 @@ mod tests {
             )
             .await;
             dial_back.stop_all();
+        });
+    }
+}
+
+/// #18: the probe that names an older hops finds one offering only
+/// classical key exchange, and never mistakes this version for one.
+#[cfg(test)]
+mod the_probe_for_an_older_hops {
+    use super::*;
+    use crate::test_harness::{classical_only_listener, machine, run_local};
+    use crate::trust::TrustStore;
+    use std::net::Ipv4Addr;
+    use std::sync::RwLock;
+
+    // LEDGER T18-6 | class B | 1 return value: without_hybrid_at against a classical-only stand-in and against the production listener
+    #[test]
+    fn it_answers_for_a_classical_only_hops_and_not_for_this_version() {
+        run_local(async {
+            let loopback = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+            let old = machine();
+            let old_port = classical_only_listener(&old);
+            assert_eq!(
+                without_hybrid_at(&loopback, old_port).await,
+                Some(SocketAddr::new(loopback[0], old_port)),
+                "a hops offering only classical key exchange was not found"
+            );
+
+            let new = machine();
+            let trust: Trust = Arc::new(RwLock::new(
+                TrustStore::new(&new.fingerprint, 0).expect("ours"),
+            ));
+            let (clipboard_tx, _clipboard) = local_channel::mpsc::channel();
+            std::mem::forget(_clipboard);
+            let (_listener, new_port) = crate::listen::LanMouseListener::bind_loopback(
+                new.identity.clone(),
+                trust,
+                clipboard_tx,
+            )
+            .await
+            .expect("a loopback listener");
+            assert_eq!(
+                without_hybrid_at(&loopback, new_port).await,
+                None,
+                "a hops of this version was said to be older than v0.13.1: the \
+                 probe offered it a group it accepts"
+            );
         });
     }
 }

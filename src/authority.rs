@@ -245,7 +245,7 @@ impl SoftwareAuthority {
     fn from_key_pair(key_pair: &rcgen::KeyPair, path: &Path) -> Result<Self, AuthorityError> {
         let alg = SignatureAlg::EcdsaP256Sha256;
         let pkcs8 = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-        let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(&pkcs8).map_err(|e| {
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&pkcs8).map_err(|e| {
             AuthorityError::Unusable {
                 path: path.to_path_buf(),
                 reason: e.to_string(),
@@ -321,7 +321,7 @@ fn verification_algorithms(
     static P256: OnceLock<&'static [&'static dyn SignatureVerificationAlgorithm]> = OnceLock::new();
     match alg {
         SignatureAlg::EcdsaP256Sha256 => P256.get_or_init(|| {
-            let provider = rustls::crypto::ring::default_provider();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
             provider
                 .signature_verification_algorithms
                 .mapping

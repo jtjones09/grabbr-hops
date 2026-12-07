@@ -129,7 +129,7 @@ impl ServerCertVerifier for AnyServer {
         Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -179,7 +179,7 @@ async fn prompts(events: &mut AsyncFrontendEventReader, within: Duration) -> Vec
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_stranger_prompts_only_while_add_device_is_open() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (daemon, port) = start();
     let (mut events, mut requests) = hops_ipc::connect_async(Some(Duration::from_secs(10)))
         .await

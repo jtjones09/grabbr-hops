@@ -66,7 +66,7 @@ async fn announce(
 // LEDGER T2370 | class B | 2 bytes (IPC events) from the built daemon: FrontendEvent::State of a pinned device
 #[tokio::test(flavor = "current_thread")]
 async fn a_machine_sharing_an_address_cannot_set_another_devices_build_or_capabilities() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let desk = common::Identity::new();
     let laptop = common::Identity::new();
     // The device dials nowhere during the test: nothing crosses to it.

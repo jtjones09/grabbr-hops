@@ -18,7 +18,7 @@ const AT_ONCE: Duration = Duration::from_secs(1);
 // LEDGER T66 | class B | 5 process: FrontendEvent::IncomingDisconnected from the built daemon over IPC
 #[tokio::test(flavor = "current_thread")]
 async fn a_closed_inbound_link_is_shown_down_within_a_second() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let peer = common::Identity::new();
     let fingerprint = peer.fingerprint();
     let (daemon, port) = common::start_paired(

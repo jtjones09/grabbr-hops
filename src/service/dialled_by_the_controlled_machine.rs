@@ -817,7 +817,7 @@ fn a_copied_certificate_at_a_devices_address_does_not_claim_the_device() {
             }
         }
         crate::transport::install_crypto_provider();
-        let key = rustls::crypto::ring::default_provider()
+        let key = rustls::crypto::aws_lc_rs::default_provider()
             .key_provider
             .load_private_key(impostor.identity.key.clone_key())
             .expect("a signing key");

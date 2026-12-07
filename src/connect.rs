@@ -114,6 +114,13 @@ pub(crate) enum DialRefusal {
         handle: ClientHandle,
         addr: SocketAddr,
     },
+    /// The device's addresses answered no dial, and a hops answered at
+    /// `addr` once offered classical key exchange: a hops older than
+    /// v0.13.1, which links only with X25519 and ML-KEM-768 together (#18).
+    WithoutHybrid {
+        handle: ClientHandle,
+        addr: SocketAddr,
+    },
     /// This machine dials the device to be driven by it (#15), and its
     /// hostname resolves to no address, with no other address to dial.
     NotResolved {
@@ -265,7 +272,9 @@ fn client_config_with(
     verifier: Arc<FpServerVerifier>,
     role: transport::Dialler,
 ) -> ClientConfig {
-    let mut crypto = rustls::ClientConfig::builder()
+    let mut crypto = rustls::ClientConfig::builder_with_provider(transport::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
@@ -1273,10 +1282,22 @@ async fn connect_to_handle(
                         // older hops may still answer at the port it used to
                         // (#16): asked, so the person hears why, not just
                         // that it is unreachable.
-                        TrustPrompt::Nothing if port == DEFAULT_PORT && !addrs.is_empty() => {
+                        TrustPrompt::Nothing if !addrs.is_empty() => {
                             let ips: Vec<_> = addrs.iter().map(|a| a.ip()).collect();
                             let refusals = refusals.clone();
                             spawn_local(async move {
+                                // A hops older than v0.13.1 answers only a
+                                // classical offer (#18).
+                                if let Some(addr) =
+                                    crate::dial_back::without_hybrid_at(&ips, port).await
+                                {
+                                    let _ =
+                                        refusals.send(DialRefusal::WithoutHybrid { handle, addr });
+                                    return;
+                                }
+                                if port != DEFAULT_PORT {
+                                    return;
+                                }
                                 let at = crate::dial_back::older_version_at(
                                     &ips,
                                     hops_ipc::PORT_BEFORE_V013,
@@ -2729,7 +2750,7 @@ mod tests {
                 Some(self.0.clone())
             }
         }
-        let key = rustls::crypto::ring::default_provider()
+        let key = rustls::crypto::aws_lc_rs::default_provider()
             .key_provider
             .load_private_key(signer.key.clone_key())
             .expect("a signing key");
@@ -2989,7 +3010,7 @@ mod tests {
             }
         }
         let presented = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut crypto = rustls::ServerConfig::builder()
             .with_client_cert_verifier(Arc::new(Counts(presented.clone(), provider)))
             .with_single_cert(vec![me.cert.clone()], me.key.clone_key())

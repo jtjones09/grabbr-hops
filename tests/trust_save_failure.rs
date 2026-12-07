@@ -146,7 +146,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 #[test]
 fn a_trust_change_that_cannot_be_saved_is_shown_to_every_frontend() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

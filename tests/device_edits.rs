@@ -313,7 +313,7 @@ async fn until(what: &str, limit: Duration, done: impl Fn() -> bool) -> bool {
 
 fn local(test: impl std::future::Future<Output = ()>) {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

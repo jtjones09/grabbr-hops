@@ -735,3 +735,53 @@ fn a_crossing_into_a_machine_paired_with_an_older_version_says_to_pair_it_again(
         );
     });
 }
+
+// LEDGER T18-3 | class B | 5 runtime log line: the app's Error event over the real IPC socket, after the production dial path probes a stand-in for a hops older than v0.13.1
+/// A crossing into a machine running a hops older than v0.13.1, which
+/// offers only classical key exchange, makes no link, and the app is told
+/// to update hops on it by name (#18).
+#[test]
+fn a_crossing_into_a_machine_without_the_hybrid_says_to_update_it() {
+    run_local(async {
+        let desk = machine();
+        let desk_port = crate::test_harness::classical_only_listener(&desk);
+        let script = Script::new();
+        let (mut service, scratch) = paired_daemon(
+            "nohybrid",
+            &format!(
+                "[[clients]]\nposition = \"left\"\nips = [\"127.0.0.1\"]\nport = {desk_port}\n\
+                 activate_on_startup = true\nfingerprint = \"{fp}\"\n",
+                fp = desk.fingerprint
+            ),
+            &[(&desk.fingerprint, "desk mac", Caps::DRIVE)],
+            &script,
+        )
+        .await;
+        let mut app = attached(&mut service, &scratch).await;
+        let crossing = async {
+            loop {
+                script.push(Position::Left, CaptureEvent::Begin);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let mut seen = Vec::new();
+        let told = tokio::select! {
+            told = app.next_text("Error", &mut seen, |t| t.contains("desk mac")) => told,
+            ended = service.run() => panic!("the daemon ended: {:?}", ended.err()),
+            _ = crossing => unreachable!(),
+            _ = tokio::time::sleep(DEADLINE) => None,
+        };
+        service.capture.terminate().await;
+        service.emulation.terminate().await;
+        service.resolver.terminate().await;
+        let told = told.unwrap_or_else(|| {
+            panic!("the app was told nothing naming the desk mac; it was told: {seen:?}")
+        });
+        assert_eq!(
+            told,
+            super::without_hybrid_notice("desk mac"),
+            "a dial to a machine offering only classical key exchange did not say \
+             to update hops on it"
+        );
+    });
+}

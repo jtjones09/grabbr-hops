@@ -125,7 +125,7 @@ async fn wait_for(what: &str, log: impl Fn() -> String, done: impl Fn() -> bool)
 // LEDGER T2184 | class B | 5 process: the built daemon over IPC, and its log; 2 links opened and closed at a QUIC receiver, and a session it opened to the daemon
 #[test]
 fn switching_a_device_off_closes_its_link_and_switching_it_on_dials_again() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

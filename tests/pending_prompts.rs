@@ -130,7 +130,7 @@ impl ServerCertVerifier for AnyServer {
         Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -224,7 +224,7 @@ fn prompts(events: &[FrontendEvent]) -> Vec<(String, AttemptOrigin, Option<Socke
 // LEDGER T2 T3 T4 T5 T6 T7 | class B | 2 bytes (IPC events) + 5 process log line: the hops daemon binary
 #[tokio::test(flavor = "current_thread")]
 async fn an_admitted_pairing_request_names_its_address_is_logged_and_survives_a_new_frontend() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (daemon, port) = start();
     let (mut first, mut requests) = hops_ipc::connect_async(Some(Duration::from_secs(10)))
         .await

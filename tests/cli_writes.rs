@@ -205,7 +205,7 @@ impl ServerCertVerifier for AnyServer {
         Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -215,7 +215,7 @@ impl ServerCertVerifier for AnyServer {
 /// return that machine's fingerprint in the daemon's format. The daemon
 /// refuses the handshake; what matters is the request it leaves.
 fn knock(port: u16) -> String {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let key = rcgen::KeyPair::generate().expect("a key");
     let cert = rcgen::CertificateParams::new(vec!["grabbr".to_owned()])
         .expect("params")

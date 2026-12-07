@@ -162,7 +162,7 @@ async fn settle(for_: Duration) {
 
 #[test]
 fn a_device_added_while_pairing_is_open_is_dialled_until_switched_off() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

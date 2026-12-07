@@ -434,6 +434,21 @@ impl ClientManager {
             .is_some_and(|(_, s)| s.active)
     }
 
+    /// The devices `ip` is an address of: one of those it dials, or the one
+    /// its connection is open to.
+    pub(crate) fn handles_with_ip(&self, ip: std::net::IpAddr) -> Vec<ClientHandle> {
+        self.clients
+            .borrow()
+            .iter()
+            .filter(|(_, (c, s))| {
+                c.fix_ips.contains(&ip)
+                    || s.ips.contains(&ip)
+                    || s.active_addr.is_some_and(|a| a.ip() == ip)
+            })
+            .map(|(h, _)| h)
+            .collect()
+    }
+
     /// The devices whose connection is open to `addr`.
     pub(crate) fn handles_at(&self, addr: SocketAddr) -> Vec<ClientHandle> {
         self.clients

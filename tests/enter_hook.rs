@@ -42,7 +42,7 @@ impl Daemon {
 /// A device that answers every ping with "my input emulation is on" and
 /// acknowledges every crossing, on its own thread; its port and fingerprint.
 fn device() -> (u16, String) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let identity = common::Identity::new();
     let fingerprint = identity.fingerprint();
     let (port_tx, port_rx) = std::sync::mpsc::channel();
