@@ -132,6 +132,54 @@ impl Shared {
     }
 }
 
+/// Say what motion began a crossing and which process posted it, with the
+/// motion before it: a jump between the two is a warp, not a hand moving.
+fn log_crossing(pos: Position, seen: &Seen, before: Option<&Seen>, bounds: Bounds) {
+    let before = before.map_or_else(
+        || "none".to_string(),
+        |b| {
+            format!(
+                "({:.0}, {:.0}) from {}",
+                b.x,
+                b.y,
+                process_name(b.source_pid)
+            )
+        },
+    );
+    log::info!(
+        "edge crossing to {pos:?}: motion at ({:.1}, {:.1}) delta ({:.1}, {:.1}) from {}; \
+         motion before it at {before}; screen {:?}",
+        seen.x,
+        seen.y,
+        seen.dx,
+        seen.dy,
+        process_name(seen.source_pid),
+        bounds,
+    );
+}
+
+/// `pid N (/path/to/binary)`, or `the hardware` for pid 0.
+fn process_name(pid: i64) -> String {
+    if pid == 0 {
+        return "the hardware (pid 0)".to_string();
+    }
+    let mut buf = [0u8; 4096];
+    // SAFETY: the buffer is valid for its full length for the call.
+    let n = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    let path = if n > 0 {
+        String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+    } else {
+        "unknown".to_string()
+    };
+    format!("pid {pid} ({path})")
+}
+
 /// Lock `shared` from the daemon side. The tap callbacks never wait for it,
 /// so it is only ever held for a copy; a poisoned lock still holds valid data.
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -219,6 +267,8 @@ struct Seen {
     point_h: i64,
     line_v: i64,
     line_h: i64,
+    /// The process that posted a motion event; 0 for the hardware.
+    source_pid: i64,
 }
 
 impl Seen {
@@ -237,6 +287,7 @@ impl Seen {
             point_h: 0,
             line_v: 0,
             line_h: 0,
+            source_pid: 0,
         }
     }
 
@@ -254,6 +305,8 @@ impl Seen {
                 seen.y = at.y;
                 seen.dx = ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
                 seen.dy = ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
+                seen.source_pid =
+                    ev.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
             }
             CGEventType::KeyDown | CGEventType::KeyUp => {
                 seen.keycode = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
@@ -847,6 +900,8 @@ struct Core<T: Taps> {
     modifier_state: XMods,
     /// Every tap is gone; nothing more is done.
     halted: bool,
+    /// The motion the listen tap saw before this one, for the crossing log.
+    last_motion: Option<Seen>,
 }
 
 impl<T: Taps> Core<T> {
@@ -866,6 +921,7 @@ impl<T: Taps> Core<T> {
             enter_position: None,
             modifier_state: XMods::empty(),
             halted: false,
+            last_motion: None,
         }
     }
 
@@ -890,6 +946,7 @@ impl<T: Taps> Core<T> {
             (None, TapKind::Listen) => {
                 if matches!(seen.ty, CGEventType::MouseMoved) {
                     self.check_crossing(seen, now);
+                    self.last_motion = Some(*seen);
                 }
                 Verdict::Keep
             }
@@ -947,6 +1004,7 @@ impl<T: Taps> Core<T> {
         if self.cooldown.iter().any(|&(p, _)| p == pos) {
             return;
         }
+        log_crossing(pos, seen, self.last_motion.as_ref(), bounds);
         self.begin(pos, seen, bounds, now);
     }
 
@@ -2535,6 +2593,18 @@ mod the_tap_callbacks {
         seen.y = 400.0;
         seen.dx = dx;
         seen
+    }
+
+    #[test]
+    fn a_crossing_names_the_process_that_posted_its_motion() {
+        let me = std::process::id() as i64;
+        let exe = std::env::current_exe().unwrap();
+        let named = super::process_name(me);
+        assert!(
+            named.contains(&*exe.file_name().unwrap().to_string_lossy()),
+            "{named}"
+        );
+        assert_eq!(super::process_name(0), "the hardware (pid 0)");
     }
 
     /// The motion that crosses to the peer on the right.
